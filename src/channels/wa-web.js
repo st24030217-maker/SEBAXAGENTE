@@ -36,7 +36,9 @@ export const waActivo = () => !/^(0|false|no)$/i.test(process.env.WHATSAPP_CHIP 
 export const waConectado = () => estado === "conectado" && !!sock;
 
 function asegurarTablas() {
-  db().exec(`CREATE TABLE IF NOT EXISTS wa_contactos (id TEXT PRIMARY KEY, jid TEXT NOT NULL, actualizado TEXT NOT NULL);`);
+  db().exec(`CREATE TABLE IF NOT EXISTS wa_contactos (id TEXT PRIMARY KEY, jid TEXT NOT NULL, actualizado TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS wa_vistos (id TEXT PRIMARY KEY, creado TEXT NOT NULL);`);
+  db().prepare("DELETE FROM wa_vistos WHERE creado < ?").run(new Date(Date.now() - 30 * 86400_000).toISOString());
 }
 
 /** Últimos 10 dígitos (número mexicano sin lada de país). */
@@ -109,8 +111,9 @@ async function conectar() {
     }
   });
   sock.ev.on("messages.upsert", ({ messages, type }) => {
-    if (type !== "notify") return;
-    for (const m of messages) recibir(m).catch((e) => console.error("[whatsapp] mensaje:", e.message));
+    // "append" trae lo que llegó mientras el chip estaba desconectado (antes se descartaba y se perdía).
+    if (type !== "notify" && type !== "append") return;
+    for (const m of messages) recibir(m, { atrasado: type === "append" }).catch((e) => console.error("[whatsapp] mensaje:", e.message));
   });
 }
 
@@ -235,9 +238,58 @@ const avisoImagenReciente = (id) =>
     .prepare("SELECT 1 FROM eventos WHERE tipo = 'imagenes_sin_texto' AND conversacion_id = ? AND creado >= ?")
     .get(`wa:${id}`, new Date(Date.now() - 6 * 3600_000).toISOString());
 
-async function recibir(m) {
+// ---------- Mensajes atrasados ----------
+// Lo que los clientes escriben con el chip desconectado llega al reconectar. Se contesta si es reciente;
+// si es más viejo, solo se le avisa a Sebastián para que lo vea él.
+const HORAS_ATRASADO = 72;
+const TIPOS_CON_CONTENIDO = ["imageMessage", "videoMessage", "audioMessage", "stickerMessage", "documentMessage", "documentWithCaptionMessage", "locationMessage", "contactMessage", "viewOnceMessage", "viewOnceMessageV2", "ephemeralMessage"];
+
+/** Hora (ms) en que se escribió el mensaje, según WhatsApp. */
+export const horaDe = (m, siNo = Date.now()) => {
+  const t = Number(m.messageTimestamp?.toNumber?.() ?? m.messageTimestamp ?? 0);
+  return t > 0 ? t * 1000 : siNo;
+};
+
+/** "contestar" | "avisar" (muy viejo) | "ignorar" (avisos de sistema, reacciones, llaves...) */
+export function queHacerConAtrasado(m, ahora = Date.now()) {
+  if (!m.message || m.messageStubType) return "ignorar";
+  if (!textoDe(m).trim() && !TIPOS_CON_CONTENIDO.some((t) => m.message[t])) return "ignorar";
+  return ahora - horaDe(m, ahora) <= HORAS_ATRASADO * 3600_000 ? "contestar" : "avisar";
+}
+
+/** Marca el mensaje como visto. Devuelve false si ya se había procesado (para no contestar dos veces). */
+export function marcarVisto(m) {
+  if (!m.key?.id) return true;
+  return db().prepare("INSERT OR IGNORE INTO wa_vistos (id, creado) VALUES (?, ?)").run(`${m.key.remoteJid}|${m.key.id}`, now()).changes > 0;
+}
+
+// Última vez (ms) que se le escribió a cada contacto desde el chip o su celular.
+const ultimoNuestro = new Map();
+
+/** ¿Alguien del equipo ya le contestó después de ese momento (en el panel o desde el celular)? */
+export function yaContestado(id, hora) {
+  if ((ultimoNuestro.get(id) || 0) > hora) return true;
+  return !!db()
+    .prepare("SELECT 1 FROM mensajes WHERE conversacion_id = ? AND rol = 'humano' AND creado > ?")
+    .get(`wa:${id}`, new Date(hora).toISOString());
+}
+
+export async function recibir(m, { atrasado = false } = {}) {
   const jid = m.key?.remoteJid || "";
+  if (m.key?.fromMe && (jid.endsWith("@s.whatsapp.net") || jid.endsWith("@lid"))) {
+    const { id: de } = contactoDe(m);
+    ultimoNuestro.set(de, Math.max(ultimoNuestro.get(de) || 0, horaDe(m)));
+  }
   if (m.key?.fromMe || !jid || jid.endsWith("@g.us") || jid === "status@broadcast" || jid.endsWith("@newsletter")) return;
+  if (atrasado) {
+    const accion = queHacerConAtrasado(m);
+    if (accion === "ignorar") return;
+    if (accion === "avisar") {
+      const quien = contactoDe(m).id;
+      if (marcarVisto(m)) notifyOwner("derivacion", `${m.pushName || quien} (${quien}) escribió hace más de ${HORAS_ATRASADO} horas, mientras el chip estaba desconectado: "${textoDe(m).slice(0, 200) || "imagen, audio o archivo"}". El agente no le contestó; míralo tú.`, { id: quien });
+      return;
+    }
+  }
   const { id } = contactoDe(m);
   db().prepare("INSERT INTO wa_contactos (id, jid, actualizado) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET jid = excluded.jid, actualizado = excluded.actualizado").run(id, jid, now());
   let texto = textoDe(m).trim();
@@ -246,8 +298,12 @@ async function recibir(m) {
     else if (m.message) texto = SOLO_IMAGEN;
     else return;
   }
-  const p = pendientes.get(id) || { textos: [], instantaneas: new Set(), nombre: m.pushName || null, timer: null };
-  const llegada = Date.now();
+  if (!marcarVisto(m)) return;
+  const p = pendientes.get(id) || { textos: [], instantaneas: new Set(), nombre: m.pushName || null, timer: null, atrasado: false, hora: 0 };
+  const llegada = atrasado ? horaDe(m) : Date.now();
+  if (atrasado) p.atrasado = true;
+  else p.enVivo = true;
+  p.hora = Math.max(p.hora, llegada);
   const ctx = contextoLlegada(id, llegada);
   if (esRespuestaInstantanea(texto, ctx.segundos, ctx.platicando)) p.instantaneas.add(texto);
   p.textos.push(texto);
@@ -272,11 +328,19 @@ async function recibir(m) {
       }
       return;
     }
+    // Atrasado y ya contestado por Sebastián mientras tanto: solo se guarda.
+    if (p.atrasado && !p.enVivo && yaContestado(id, p.hora)) {
+      const c = getOrCreateConversation("wa", id, p.nombre);
+      addTranscript(c.id, "cliente", p.textos.join("\n"));
+      logEvent("atrasado_ya_contestado", c.id, { id });
+      return;
+    }
+    if (p.atrasado) console.log(`[whatsapp] mensaje atrasado de ${id}: se contesta`);
     procesarMensaje({ id, jid, texto: p.textos.join("\n"), nombre: p.nombre }).catch((e) => {
       console.error(`[whatsapp] ${id}:`, e.message);
       notifyOwner("error", `No se pudo responder el WhatsApp de ${p.nombre || id}: ${e.message}`);
     });
-  }, Number(process.env.WA_ESPERA_MS || 7000));
+  }, Number(process.env.WA_ESPERA_MS || (p.atrasado ? 20_000 : 7000)));
   pendientes.set(id, p);
 }
 
