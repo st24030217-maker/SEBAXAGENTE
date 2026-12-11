@@ -36,7 +36,9 @@ export const waActivo = () => !/^(0|false|no)$/i.test(process.env.WHATSAPP_CHIP 
 export const waConectado = () => estado === "conectado" && !!sock;
 
 function asegurarTablas() {
-  db().exec(`CREATE TABLE IF NOT EXISTS wa_contactos (id TEXT PRIMARY KEY, jid TEXT NOT NULL, actualizado TEXT NOT NULL);`);
+  db().exec(`CREATE TABLE IF NOT EXISTS wa_contactos (id TEXT PRIMARY KEY, jid TEXT NOT NULL, actualizado TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS wa_vistos (id TEXT PRIMARY KEY, creado TEXT NOT NULL);`);
+  db().prepare("DELETE FROM wa_vistos WHERE creado < ?").run(new Date(Date.now() - 30 * 86400_000).toISOString());
 }
 
 /** Últimos 10 dígitos (número mexicano sin lada de país). */
@@ -109,8 +111,9 @@ async function conectar() {
     }
   });
   sock.ev.on("messages.upsert", ({ messages, type }) => {
-    if (type !== "notify") return;
-    for (const m of messages) recibir(m).catch((e) => console.error("[whatsapp] mensaje:", e.message));
+    // "append" trae lo que llegó mientras el chip estaba desconectado (antes se descartaba y se perdía).
+    if (type !== "notify" && type !== "append") return;
+    for (const m of messages) recibir(m, { atrasado: type === "append" }).catch((e) => console.error("[whatsapp] mensaje:", e.message));
   });
 }
 
@@ -186,8 +189,32 @@ const PATRONES_AUTOMATICOS = [
   /(mensaje|respuesta) autom[aá]tic/i,
   /(estamos|nos encontramos) fuera (de|del) horario/i,
   /(haznos|h[aá]ganos|d[ée]janos) saber (c[oó]mo|en qu[eé]) (podemos|te podemos) ayudar/i,
+  /agradecemos su preferencia/i,
+  /no (realizamos|damos|brindamos|atendemos) (consultas|informes|atenci[oó]n)[^.]{0,30}(v[ií]a|por) (whats|redes|este medio)/i,
+  /(est[aá]|la) cuenta (es|est[aá]) (manejada|atendida|administrada) por/i,
+  /bienvenid[oa]s?(\s*\(a\))? a /i,
 ];
 export const esRespuestaAutomatica = (texto) => PATRONES_AUTOMATICOS.some((r) => r.test(String(texto || "")));
+
+// Nadie lee nuestro mensaje y escribe un texto largo en segundos: si llega así justo después de que
+// le escribimos (y la persona no venía platicando), es la respuesta automática de su WhatsApp Business.
+const SEGUNDOS_INSTANTANEA = 20;
+const LARGO_INSTANTANEA = 60;
+export function esRespuestaInstantanea(texto, segundosDesdeNuestro, platicandoReciente = false) {
+  if (platicandoReciente || segundosDesdeNuestro == null) return false;
+  return segundosDesdeNuestro >= 0 && segundosDesdeNuestro < SEGUNDOS_INSTANTANEA && String(texto || "").trim().length >= LARGO_INSTANTANEA;
+}
+
+/** Segundos entre nuestro último mensaje y `llegada`, y si el cliente escribió (de verdad) en los últimos 10 minutos. */
+function contextoLlegada(id, llegada) {
+  const conv = `wa:${id}`;
+  const nuestro = db().prepare("SELECT creado FROM mensajes WHERE conversacion_id = ? AND rol = 'agente' ORDER BY id DESC LIMIT 1").get(conv);
+  const hace10 = new Date(llegada - 10 * 60_000).toISOString();
+  const platicando = !!db()
+    .prepare("SELECT 1 FROM mensajes WHERE conversacion_id = ? AND rol = 'cliente' AND creado >= ? AND texto NOT LIKE '[Respuesta automática]%'")
+    .get(conv, hace10);
+  return { segundos: nuestro ? (llegada - Date.parse(nuestro.creado)) / 1000 : null, platicando };
+}
 
 /** Guarda la respuesta automática en la conversación (para verla en el panel) sin que cuente como respuesta del cliente. */
 function guardarRespuestaAutomatica(id, nombre, texto) {
@@ -211,9 +238,58 @@ const avisoImagenReciente = (id) =>
     .prepare("SELECT 1 FROM eventos WHERE tipo = 'imagenes_sin_texto' AND conversacion_id = ? AND creado >= ?")
     .get(`wa:${id}`, new Date(Date.now() - 6 * 3600_000).toISOString());
 
-async function recibir(m) {
+// ---------- Mensajes atrasados ----------
+// Lo que los clientes escriben con el chip desconectado llega al reconectar. Se contesta si es reciente;
+// si es más viejo, solo se le avisa a Sebastián para que lo vea él.
+const HORAS_ATRASADO = 72;
+const TIPOS_CON_CONTENIDO = ["imageMessage", "videoMessage", "audioMessage", "stickerMessage", "documentMessage", "documentWithCaptionMessage", "locationMessage", "contactMessage", "viewOnceMessage", "viewOnceMessageV2", "ephemeralMessage"];
+
+/** Hora (ms) en que se escribió el mensaje, según WhatsApp. */
+export const horaDe = (m, siNo = Date.now()) => {
+  const t = Number(m.messageTimestamp?.toNumber?.() ?? m.messageTimestamp ?? 0);
+  return t > 0 ? t * 1000 : siNo;
+};
+
+/** "contestar" | "avisar" (muy viejo) | "ignorar" (avisos de sistema, reacciones, llaves...) */
+export function queHacerConAtrasado(m, ahora = Date.now()) {
+  if (!m.message || m.messageStubType) return "ignorar";
+  if (!textoDe(m).trim() && !TIPOS_CON_CONTENIDO.some((t) => m.message[t])) return "ignorar";
+  return ahora - horaDe(m, ahora) <= HORAS_ATRASADO * 3600_000 ? "contestar" : "avisar";
+}
+
+/** Marca el mensaje como visto. Devuelve false si ya se había procesado (para no contestar dos veces). */
+export function marcarVisto(m) {
+  if (!m.key?.id) return true;
+  return db().prepare("INSERT OR IGNORE INTO wa_vistos (id, creado) VALUES (?, ?)").run(`${m.key.remoteJid}|${m.key.id}`, now()).changes > 0;
+}
+
+// Última vez (ms) que se le escribió a cada contacto desde el chip o su celular.
+const ultimoNuestro = new Map();
+
+/** ¿Alguien del equipo ya le contestó después de ese momento (en el panel o desde el celular)? */
+export function yaContestado(id, hora) {
+  if ((ultimoNuestro.get(id) || 0) > hora) return true;
+  return !!db()
+    .prepare("SELECT 1 FROM mensajes WHERE conversacion_id = ? AND rol = 'humano' AND creado > ?")
+    .get(`wa:${id}`, new Date(hora).toISOString());
+}
+
+export async function recibir(m, { atrasado = false } = {}) {
   const jid = m.key?.remoteJid || "";
+  if (m.key?.fromMe && (jid.endsWith("@s.whatsapp.net") || jid.endsWith("@lid"))) {
+    const { id: de } = contactoDe(m);
+    ultimoNuestro.set(de, Math.max(ultimoNuestro.get(de) || 0, horaDe(m)));
+  }
   if (m.key?.fromMe || !jid || jid.endsWith("@g.us") || jid === "status@broadcast" || jid.endsWith("@newsletter")) return;
+  if (atrasado) {
+    const accion = queHacerConAtrasado(m);
+    if (accion === "ignorar") return;
+    if (accion === "avisar") {
+      const quien = contactoDe(m).id;
+      if (marcarVisto(m)) notifyOwner("derivacion", `${m.pushName || quien} (${quien}) escribió hace más de ${HORAS_ATRASADO} horas, mientras el chip estaba desconectado: "${textoDe(m).slice(0, 200) || "imagen, audio o archivo"}". El agente no le contestó; míralo tú.`, { id: quien });
+      return;
+    }
+  }
   const { id } = contactoDe(m);
   db().prepare("INSERT INTO wa_contactos (id, jid, actualizado) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET jid = excluded.jid, actualizado = excluded.actualizado").run(id, jid, now());
   let texto = textoDe(m).trim();
@@ -222,16 +298,24 @@ async function recibir(m) {
     else if (m.message) texto = SOLO_IMAGEN;
     else return;
   }
-  const p = pendientes.get(id) || { textos: [], nombre: m.pushName || null, timer: null };
+  if (!marcarVisto(m)) return;
+  const p = pendientes.get(id) || { textos: [], instantaneas: new Set(), nombre: m.pushName || null, timer: null, atrasado: false, hora: 0 };
+  const llegada = atrasado ? horaDe(m) : Date.now();
+  if (atrasado) p.atrasado = true;
+  else p.enVivo = true;
+  p.hora = Math.max(p.hora, llegada);
+  const ctx = contextoLlegada(id, llegada);
+  if (esRespuestaInstantanea(texto, ctx.segundos, ctx.platicando)) p.instantaneas.add(texto);
   p.textos.push(texto);
   clearTimeout(p.timer);
   p.timer = setTimeout(() => {
     pendientes.delete(id);
     // Las respuestas automáticas se guardan aparte; si la persona escribió algo más, se responde solo eso.
-    const automaticas = p.textos.filter(esRespuestaAutomatica);
+    const esAuto = (t) => esRespuestaAutomatica(t) || p.instantaneas.has(t);
+    const automaticas = p.textos.filter(esAuto);
     if (automaticas.length) {
       for (const t of automaticas) guardarRespuestaAutomatica(id, p.nombre, t);
-      p.textos = p.textos.filter((t) => !esRespuestaAutomatica(t));
+      p.textos = p.textos.filter((t) => !esAuto(t));
       if (!p.textos.length) return;
     }
     // Solo imágenes otra vez (ya se le pidió una vez que lo escribiera): el bot no repite lo mismo;
@@ -244,11 +328,19 @@ async function recibir(m) {
       }
       return;
     }
+    // Atrasado y ya contestado por Sebastián mientras tanto: solo se guarda.
+    if (p.atrasado && !p.enVivo && yaContestado(id, p.hora)) {
+      const c = getOrCreateConversation("wa", id, p.nombre);
+      addTranscript(c.id, "cliente", p.textos.join("\n"));
+      logEvent("atrasado_ya_contestado", c.id, { id });
+      return;
+    }
+    if (p.atrasado) console.log(`[whatsapp] mensaje atrasado de ${id}: se contesta`);
     procesarMensaje({ id, jid, texto: p.textos.join("\n"), nombre: p.nombre }).catch((e) => {
       console.error(`[whatsapp] ${id}:`, e.message);
       notifyOwner("error", `No se pudo responder el WhatsApp de ${p.nombre || id}: ${e.message}`);
     });
-  }, Number(process.env.WA_ESPERA_MS || 7000));
+  }, Number(process.env.WA_ESPERA_MS || (p.atrasado ? 20_000 : 7000)));
   pendientes.set(id, p);
 }
 
@@ -308,8 +400,9 @@ export async function probarPrimerMensaje() {
   if (!p) throw new Error("No hay ningún negocio con mensaje listo");
   jidDueno ||= await resolverJid(tel);
   const video = videoPresentacion();
-  if (video) await enviarVideo(jidDueno, video, p.whatsapp_texto);
-  else await enviarTexto(jidDueno, p.whatsapp_texto);
+  const texto = conPortafolio(p.whatsapp_texto);
+  if (video) await enviarVideo(jidDueno, video, texto);
+  else await enviarTexto(jidDueno, texto);
   return { negocio: p.nombre, video: !!video, numero: tel };
 }
 
@@ -421,8 +514,25 @@ async function enviarTexto(jid, texto) {
 
 /** Para sendToChannel (mensajes del panel, seguimientos, recordatorios de cita). */
 /** Ruta del video de presentación ("quiénes somos"), si está cargado y pesa menos de 16 MB. */
-export function videoPresentacion() {
-  const v = getProspeccion().envio.video_presentacion;
+/**
+ * Todo primer mensaje a un negocio lleva el link del portafolio (además de su muestra, si la tiene).
+ * Va antes de la pregunta final para que el mensaje siga terminando en algo fácil de responder.
+ */
+export function conPortafolio(texto, url = getProspeccion().remitente?.portafolio) {
+  const t = String(texto || "");
+  if (!url || !t.trim() || t.includes(url)) return t;
+  const linea = `Y aquí pueden ver otros trabajos míos: ${url}`;
+  const partes = t.trimEnd().split(/\n\s*\n/);
+  if (partes.length > 1 && /\?\s*$/.test(partes.at(-1))) partes.splice(-1, 0, linea);
+  else partes.push(linea);
+  return partes.join("\n\n");
+}
+
+export const videoPresentacion = () => rutaVideo(getProspeccion().envio.video_presentacion);
+/** Video "Proyectos reales" (trabajos entregados a clientes): da confianza cuando el cliente duda. */
+export const videoProyectos = () => rutaVideo(getProspeccion().envio.video_proyectos);
+
+function rutaVideo(v) {
   if (!v) return null;
   const ruta = path.isAbsolute(v) ? v : path.join(ROOT, v);
   try {
@@ -448,9 +558,8 @@ async function enviarVideo(jid, ruta, caption) {
 }
 
 /** Para el agente: manda el video de presentación a un contacto de WhatsApp. */
-export async function sendWaVideo(id, caption = "") {
-  const ruta = videoPresentacion();
-  if (!ruta) throw new Error("No hay video de presentación cargado");
+export async function sendWaVideo(id, caption = "", ruta = videoPresentacion()) {
+  if (!ruta) throw new Error("No hay video cargado");
   const fila = db().prepare("SELECT jid FROM wa_contactos WHERE id = ?").get(String(id));
   const jid = fila?.jid || (/^\d{10}$/.test(String(id)) ? await resolverJid(id) : null);
   if (!jid) throw new Error("No se encontró el chat de WhatsApp de este contacto");
@@ -634,6 +743,8 @@ export async function enviarSiguienteWa(ahora = new Date()) {
         const video = propio || (e.video_en_primer_mensaje !== false ? videoPresentacion() : null);
         // El link del boceto siempre sale con la dirección pública actual (Render o túnel pudieron cambiar).
         if (/^https:\/\//.test(baseBocetos())) p.whatsapp_texto = p.whatsapp_texto.replace(/https?:\/\/[^\s/]+\/m\//g, `${baseBocetos()}/m/`);
+        p.whatsapp_texto = conPortafolio(p.whatsapp_texto);
+        db().prepare("UPDATE prospectos SET whatsapp_texto = ? WHERE id = ?").run(p.whatsapp_texto, p.id);
         if (video) await enviarVideo(jid, video, p.whatsapp_texto);
         else await enviarTexto(jid, p.whatsapp_texto);
         db().prepare("INSERT INTO wa_contactos (id, jid, actualizado) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET jid = excluded.jid").run(p.telefono, jid, now());

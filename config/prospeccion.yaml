@@ -13,7 +13,7 @@ remitente:
   # Con negocios de otras ciudades se presenta desde aquí ("de sss.solutions en Torreón"), igual que el video.
   sede: "Torreón"
   whatsapp: "+52 871 916 4677"
-  portafolio: "https://portafolio-salinas-serrano-sebastia.vercel.app"
+  portafolio: "https://sss.solutions"
   # Qué haces, en una frase. La IA la usa para redactar.
   propuesta: >
     Hago menús digitales, páginas web, apps instalables, tarjetas de fidelidad digitales,
@@ -168,6 +168,9 @@ envio:
   # video con el texto abajo, y el agente lo puede mandar cuando alguien pregunte quiénes son.
   # Si el archivo no existe, todo sigue igual que siempre (solo texto).
   video_presentacion: "public/presentacion.mp4"
+  # Video "Proyectos reales" (trabajos entregados). El agente lo manda una vez cuando el cliente
+  # pregunta precio, duda o pide ver trabajos. Máximo 16 MB.
+  video_proyectos: "public/proyectos.mp4"
   video_en_primer_mensaje: true
   # Pausa al azar entre un mensaje y otro (minutos), para que se vea natural.
   whatsapp_minutos_min: 7
